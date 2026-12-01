@@ -1,6 +1,6 @@
 # 중고거래 플랫폼
 
-지역 기반 중고거래 플랫폼의 백엔드 API 서버로, JWT 인증, 실시간 채팅, 소셜 로그인 등을 구현하고 AWS에 배포한 개인 프로젝트입니다.
+지역 기반 중고거래 플랫폼의 백엔드 API 서버로, JWT 인증, 실시간 채팅, 소셜 로그인 등을 구현하고 AWS에 배포·운영했던 개인 프로젝트입니다. (현재 비용 문제로 서버 종료, 아래 로컬 실행 가이드 참고)
 
 ---
 
@@ -67,17 +67,20 @@
 - JWT 기반 로그인 / 회원가입 (Access Token + Refresh Token HttpOnly 쿠키)
 - OAuth2 소셜 로그인 (Google, Naver)
 - 이메일 인증 기반 아이디 찾기 / 비밀번호 재설정
-- 회원 탈퇴 (Soft Delete + Redis JWT 블랙리스트)
+- 회원 탈퇴 (Soft Delete + Access Token 블랙리스트 + Refresh Token 삭제)
+- API 접근 제어 (조회만 비로그인 허용, 미인증 401 / 권한 없음 403)
 
 **게시글**
 - 게시글 CRUD + 이미지 업로드 (S3)
-- 동적 검색 (키워드, 가격범위, 지역, 판매상태) + 페이지네이션
+- 동적 검색 (키워드, 가격범위, 지역, 판매상태) + DB 레벨 페이지네이션
+- 이미지 저장 실패 시 게시글 롤백
 - 판매상태 관리 (판매중 / 예약중 / 판매완료)
 - 찜하기
 
 **채팅**
 - WebSocket + STOMP 기반 실시간 1:1 채팅
-- Redis 캐싱으로 최근 메시지 조회 성능 개선
+- Redis List로 채팅방별 최근 메시지 50개 캐싱
+- 채팅방 참여자(구매자·판매자)만 메시지 전송·조회 가능
 - StompHandler를 통한 WebSocket 연결 시 JWT 인증
 
 **댓글**
@@ -100,9 +103,7 @@
 
 ## 트러블슈팅
 
-# 중고거래 플랫폼 트러블슈팅
-
-## 1. N+1을 해결했더니 페이징이 메모리에서 처리되던 문제 ([PR #62](https://github.com/wwnss00/market-project/pull/62))
+### 1. N+1을 해결했더니 페이징이 메모리에서 처리되던 문제 ([PR #62](https://github.com/wwnss00/market-project/pull/62))
 
 **문제**
 게시글 목록 10개를 조회할 때 쿼리가 22번 실행됨(목록 1 + 작성자 10 + 이미지 10 + 전체 개수 1). `@EntityGraph(attributePaths = {"user", "images"})`로 2회까지 줄였지만, 로그에 `HHH90003004: firstResult/maxResults specified with collection fetch; applying in memory` 경고가 발생함.
@@ -123,7 +124,7 @@
 
 ---
 
-## 2. 탈퇴한 회원이 토큰을 재발급받을 수 있던 문제 ([PR #59](https://github.com/wwnss00/market-project/pull/59))
+### 2. 탈퇴한 회원이 토큰을 재발급받을 수 있던 문제 ([PR #59](https://github.com/wwnss00/market-project/pull/59))
 
 **문제**
 탈퇴 시 Access Token을 Redis 블랙리스트에 등록해 차단했지만, 브라우저에 남은 Refresh Token 쿠키로 `/api/auth/refresh`를 호출하면 새 Access Token이 발급됨. 새 토큰은 블랙리스트에 없으므로 탈퇴한 회원이 다시 API를 사용할 수 있었음.
@@ -145,7 +146,7 @@
 
 ---
 
-## 3. 이미지 저장 실패 시 게시글만 저장되던 문제 ([PR #61](https://github.com/wwnss00/market-project/pull/61))
+### 3. 이미지 저장 실패 시 게시글만 저장되던 문제 ([PR #61](https://github.com/wwnss00/market-project/pull/61))
 
 **문제**
 게시글 작성 중 이미지 저장이 실패하면 사용자는 오류(500)를 받지만, 실제로는 이미지가 빠진 게시글이 저장됨. 사용자가 다시 등록하면 중복 게시글이 생김.
@@ -169,7 +170,7 @@
 
 ---
 
-## 4. 인증·인가 검증 누락 ([PR #60](https://github.com/wwnss00/market-project/pull/60), [PR #63](https://github.com/wwnss00/market-project/pull/63))
+### 4. 인증·인가 검증 누락 ([PR #60](https://github.com/wwnss00/market-project/pull/60), [PR #63](https://github.com/wwnss00/market-project/pull/63))
 
 **문제**
 - 비로그인 상태의 게시글 작성·삭제 요청이 401이 아니라 500으로 응답됨
@@ -191,18 +192,26 @@
 
 ---
 
-## 5. CI/CD 파이프라인에서 JAR 전송 실패
+### 5. CI/CD 파이프라인에서 JAR 전송 실패
 
-(문제·대안 비교·선택은 기존 내용 유지)
+**문제**
+GitHub Actions에서 빌드한 JAR 파일(약 79MB)을 scp로 EC2에 직접 전송하려 했으나, 네트워크 속도 문제로 전송이 타임아웃되거나 실패하는 상황이 반복됨
+
+**대안 비교**
+S3를 경유해 JAR를 업로드/다운로드하는 방식은 전송 안정성은 해결됐지만, EC2에 Java를 직접 설치해야 하고 서버 환경 차이로 인한 문제가 남아 있었음. Docker 이미지 방식은 Docker Hub를 통해 안정적으로 전송 가능하고, 컨테이너 기반이라 환경 차이 문제도 해결할 수 있었음
+
+**선택**
+Docker 이미지 방식을 선택함. 전송 안정성뿐 아니라 Docker Compose로 Spring Boot와 Redis 컨테이너를 함께 관리할 수 있어 배포 구성이 단순해지고, 로컬과 운영 환경의 차이로 인한 문제도 방지 가능
 
 **결과**
-GitHub Actions에서 Docker 이미지 빌드 → Docker Hub push → EC2에서 pull → Docker Compose 실행 파이프라인을 구축해 main merge 시 자동 배포되도록 운영함. 현재는 비용 문제로 EC2 인스턴스를 중지하고 배포 트리거를 비활성화한 상태.
+GitHub Actions에서 Docker 이미지 빌드 → Docker Hub push → EC2에서 pull → Docker Compose 실행 파이프라인을 구축해 main merge 시 자동 배포되도록 운영함. 현재는 비용 문제로 AWS 리소스를 종료하고 배포 트리거를 비활성화한 상태
 
 ---
 
-## 회고 - 아쉬운 점 (교체안)
+### 아쉬운 점과 다음 과제
 
 기능을 빠르게 완성한 뒤 코드를 다시 검토하면서 토큰 재발급 우회, 메모리 페이징, 트랜잭션 롤백 누락, 권한 검증 누락을 발견함. 이후로는 문제를 재현하는 테스트를 먼저 작성해 실패를 확인한 뒤 수정하는 방식으로 작업함. 채팅 캐시가 비었을 때와 찼을 때 반환 개수가 다른 문제, 조회수 동시 증가 시 갱신 손실, S3 고아 파일 정리는 다음 개선 과제로 남겨둠.
+
 ---
 
 ## 로컬 실행 가이드
